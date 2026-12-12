@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ANTVERSE — Combat Sandbox (Prototype Latihan)</title>
+<style>
+  :root{ --bg:#1b2330; --panel:#222d3d; --ink:#e8eef7; --accent:#ffcf4d; --red:#ff5d6c; --blue:#5ec8ff; --green:#8be06a; }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font-family:"Segoe UI",system-ui,sans-serif; }
+  #wrap{ max-width:900px; margin:0 auto; padding:10px; }
+  h1{ font-size:16px; margin:4px 0; color:var(--accent); letter-spacing:.3px; }
+  .note{ font-size:11px; opacity:.7; margin:0 0 8px; }
+  canvas{ width:100%; background:#0e1622; border-radius:10px; display:block;
+    image-rendering:auto; box-shadow:0 6px 18px rgba(0,0,0,.4); }
+  #hud{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:8px;
+    background:var(--panel); padding:10px 12px; border-radius:10px; }
+  .ctl{ display:flex; flex-direction:column; gap:2px; font-size:12px; min-width:120px; }
+  .ctl b{ color:var(--accent); font-variant-numeric:tabular-nums; }
+  input[type=range]{ width:150px; accent-color:var(--accent); }
+  button{ background:var(--accent); color:#1b2330; border:0; padding:9px 16px;
+    border-radius:8px; font-weight:700; cursor:pointer; font-size:13px; }
+  button:disabled{ opacity:.4; cursor:default; }
+  #msg{ font-size:13px; min-height:18px; margin-top:6px; color:var(--blue); font-weight:600; }
+  .tag{ font-size:10px; background:#33415a; padding:2px 6px; border-radius:5px; opacity:.85; }
+  kbd{ background:#33415a; border-radius:4px; padding:1px 5px; font-size:11px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>ANTVERSE — Combat Sandbox <span class="tag">PROTOTIPE LATIHAN · aset primitif original</span></h1>
+  <p class="note">Preview fisika tembak-menembak: chibi semut, sudut, power, <b>angin</b>, trajektori, damage.
+    Model balistik g=1.2 & formula damage dari riset (BATTLE_SYSTEM / BATTLE_DAMAGE_MODEL). Bukan klien produksi, bukan server-authoritative.</p>
+  <canvas id="c" width="880" height="420"></canvas>
+  <div id="hud">
+    <div class="ctl">Sudut (angle) <b><span id="angV">45</span>°</b>
+      <input id="ang" type="range" min="5" max="85" value="45"></div>
+    <div class="ctl">Power <b><span id="powV">60</span></b>
+      <input id="pow" type="range" min="10" max="100" value="60"></div>
+    <div class="ctl">Mode tembak <b><span id="modeV">1x</span></b>
+      <input id="mode" type="range" min="1" max="3" value="1"></div>
+    <div class="ctl">Angin <b><span id="windV">0</span></b><span style="font-size:10px;opacity:.6">(acak tiap giliran)</span></div>
+    <button id="fire">TEMBAK</button>
+    <button id="reset">Ulangi</button>
+  </div>
+  <div id="msg">Giliran Anda. Atur sudut & power, perhatikan angin, lalu TEMBAK. (<kbd>←/→</kbd> sudut, <kbd>↑/↓</kbd> power, <kbd>Space</kbd> tembak)</div>
+</div>
+<script>
+"use strict";
+/* ============================================================================
+   ANTVERSE Combat Sandbox — clean-room practice prototype.
+   Original primitive art only. Ballistic + damage model grounded in research:
+   - gravity g = 1.2 (game units; scaled to pixels here), BATTLE_SYSTEM.md §2a
+   - angle + power(0..100), per-turn wind, turn-based, BATTLE_SYSTEM.md §1-2
+   - damage pipeline (simplified), BATTLE_DAMAGE_MODEL.md
+   ========================================================================== */
+const cvs = document.getElementById('c'), ctx = cvs.getContext('2d');
+const W = cvs.width, H = cvs.height;
+
+// ---- tunable constants (mirror research defaults) ----
+const G = 1.2;              // gravity (game units) — confirmed
+const PX = 26;              // px scale so the arc fills the screen nicely
+const POWER_TO_VEL = 0.42;  // maps power(0..100) -> launch speed (game units)
+const WIND_ACCEL = 0.05;    // horizontal accel per wind unit
+const MODE_SPLIT = {1:1.0, 2:0.62, 3:0.45};  // per-projectile damage share
+const BLAST_R = 70;         // blast radius (px)
+
+// ---- simple stat blocks (from the 6-stat model; tune later) ----
+function stats(atk,dmg,def,arm,luck,nim){ return {atk,dmg,def,arm,luck,nim}; }
+const PLAYER = { name:"Kamu",  color:"#5ec8ff", s: stats(400,120,300,80,260,180) };
+const ENEMY  = { name:"Robot", color:"#ff5d6c", s: stats(360,100,260,60,200,150) };
+
+// ---- terrain: two platforms with a gap (static, generated) ----
+const GROUND_Y = 360;
+const platforms = [
+  {x:40,  y:GROUND_Y, w:300, h:60},
+  {x:540, y:GROUND_Y-30, w:300, h:90},
+];
+function platformTop(px){ for(const p of platforms){ if(px>=p.x && px<=p.x+p.w) return p.y; } return H+100; }
+
+// ---- ants ----
+function mkAnt(side, ref){
+  const x = side==='L' ? 150 : 690;
+  return { x, y: platformTop(x), hp:6000, maxhp:6000, dir: side==='L'?1:-1, ref, side };
+}
+let you, foe, turn, wind, projectiles, flying, msgEl=document.getElementById('msg');
+
+function newRound(resetHp){
+  you = you && !resetHp ? you : mkAnt('L', PLAYER);
+  foe = foe && !resetHp ? foe : mkAnt('R', ENEMY);
+  if(resetHp){ you.hp=you.maxhp; foe.hp=foe.maxhp; }
+  wind = Math.round((Math.random()*2-1)*12);   // -12..12
+  document.getElementById('windV').textContent = (wind>0?'+':'')+wind;
+  projectiles = []; flying=false; turn='you';
+  setMsg("Giliran Anda. Angin: "+(wind>0?'+':'')+wind+" ("+(wind>0?'ke kanan':wind<0?'ke kiri':'tenang')+").");
+}
+function setMsg(t){ msgEl.textContent = t; }
+
+// ---- UI bindings ----
+const ang=document.getElementById('ang'), pow=document.getElementById('pow'), mode=document.getElementById('mode');
+const angV=document.getElementById('angV'), powV=document.getElementById('powV'), modeV=document.getElementById('modeV');
+ang.oninput=()=>angV.textContent=ang.value;
+pow.oninput=()=>powV.textContent=pow.value;
+mode.oninput=()=>modeV.textContent=mode.value+'x';
+document.getElementById('fire').onclick=()=>fire('you');
+document.getElementById('reset').onclick=()=>newRound(true);
+window.addEventListener('keydown',e=>{
+  if(turn!=='you'||flying) return;
+  if(e.key==='ArrowLeft'){ ang.value=Math.max(5,+ang.value-1); angV.textContent=ang.value; }
+  if(e.key==='ArrowRight'){ ang.value=Math.min(85,+ang.value+1); angV.textContent=ang.value; }
+  if(e.key==='ArrowUp'){ pow.value=Math.min(100,+pow.value+2); powV.textContent=pow.value; }
+  if(e.key==='ArrowDown'){ pow.value=Math.max(10,+pow.value-2); powV.textContent=pow.value; }
+  if(e.code==='Space'){ e.preventDefault(); fire('you'); }
+});
+
+// ---- firing ----
+function launchVec(angleDeg, power, dir){
+  const a = angleDeg*Math.PI/180;
+  const v = power*POWER_TO_VEL;           // game-unit speed
+  return { vx: Math.cos(a)*v*dir, vy: -Math.sin(a)*v };
+}
+function fire(who){
+  if(flying || turn!==who) return;
+  const shooter = who==='you'?you:foe;
+  const m = who==='you' ? +mode.value : 1;
+  let angle, power;
+  if(who==='you'){ angle=+ang.value; power=+pow.value; }
+  else { const aim = robotAim(); angle=aim.angle; power=aim.power; }
+  flying=true;
+  const base = launchVec(angle, power, shooter.dir);
+  for(let i=0;i<m;i++){
+    const spread = (m===1)?0:(i-(m-1)/2)*4;           // small angular spread for multi-shot
+    const a=(angle+spread)*Math.PI/180;
+    const v=power*POWER_TO_VEL;
+    projectiles.push({
+      x:shooter.x, y:shooter.y-28,
+      vx:Math.cos(a)*v*shooter.dir, vy:-Math.sin(a)*v,
+      who, mode:m, alive:true
+    });
+  }
+  setMsg(who==='you' ? "Peluru melesat…" : "Robot menembak…");
+}
+
+// robot aim: base 45° + ballistic solve toward target + random error (RobotCharacterCtrl.as)
+function robotAim(){
+  const dx=(you.x-foe.x), dy=(foe.y-28)-(you.y-28);
+  // solve a feasible (angle,power); try angles, pick one whose landing is near target
+  let best={angle:45,power:60,err:1e9};
+  for(let A=20;A<=80;A+=2){
+    for(let P=30;P<=100;P+=4){
+      const land=simulateLanding(foe.x, foe.y-28, A, P, foe.dir);
+      const err=Math.abs(land.x-you.x);
+      if(err<best.err) best={angle:A,power:P,err};
+    }
+  }
+  best.angle+= (Math.random()*5-2.5);   // imperfect, like the robot's random error
+  best.power+= (Math.random()*6-3);
+  return best;
+}
+function simulateLanding(x0,y0,angle,power,dir){
+  const a=angle*Math.PI/180, v=power*POWER_TO_VEL;
+  let x=x0,y=y0,vx=Math.cos(a)*v*dir,vy=-Math.sin(a)*v,t=0;
+  while(t<600){
+    vx+=WIND_ACCEL*wind*0.02; vy+=G*0.02; x+=vx*PX*0.02; y+=vy*PX*0.02;
+    if(y>=platformTop(x)-6 || x<0 || x>W){ return {x,y}; }
+    t++;
+  }
+  return {x,y};
+}
+
+// ---- damage model (simplified from BATTLE_DAMAGE_MODEL.md) ----
+function computeDamage(atkRef, defRef, mode, hitQ){
+  const a=atkRef.s, d=defRef.s;
+  let base = 300 + a.atk*1.0 + a.dmg;          // weapon base + attack + flat damage
+  base *= (MODE_SPLIT[mode]||1);
+  // crit from Lucky vs Nimble
+  const pCrit = Math.max(0, Math.min(0.6, 0.05 + a.luck/(a.luck+500) - d.nim/(d.nim+500)));
+  const crit = Math.random()<pCrit;
+  let raw = base * hitQ * (crit?1.75:1);
+  const afterArmor = Math.max(raw - d.arm*1.0, raw*0.10);
+  const defPct = d.def/(d.def+600+8*50);
+  let final = afterArmor*(1-defPct);
+  final *= 0.95+Math.random()*0.10;            // variance
+  return { dmg:Math.max(1,Math.round(final)), crit };
+}
+
+// ---- update loop ----
+let last=performance.now(), floaters=[];
+function step(now){
+  const dt=Math.min(32, now-last)/1000; last=now;
+  if(flying){
+    let anyAlive=false;
+    for(const p of projectiles){
+      if(!p.alive) continue;
+      // integrate (scaled); wind pushes horizontally, stronger at higher arcs
+      p.vx += WIND_ACCEL*wind*dt;              // wind pushes horizontally
+      p.vy += G*dt*30;                         // gravity g=1.2 (scaled for pixels)
+      p.x  += p.vx*PX*dt*2.2;
+      p.y  += p.vy*PX*dt*2.2;
+      // collision with target
+      const tgt = p.who==='you'?foe:you;
+      const d = Math.hypot(p.x-tgt.x, p.y-(tgt.y-26));
+      if(d < BLAST_R){
+        const hitQ = Math.max(0.25, 1-Math.pow(d/BLAST_R,1.5));
+        const atkRef=(p.who==='you'?PLAYER:ENEMY), defRef=(p.who==='you'?ENEMY:PLAYER);
+        const r=computeDamage(atkRef,defRef,p.mode,hitQ);
+        tgt.hp=Math.max(0,tgt.hp-r.dmg);
+        floaters.push({x:tgt.x,y:tgt.y-50,t:0,txt:(r.crit?'CRIT ':'')+r.dmg,crit:r.crit});
+        p.alive=false; continue;
+      }
+      // ground / bounds
+      if(p.y>=platformTop(p.x)-4){ floaters.push({x:p.x,y:platformTop(p.x)-20,t:0,txt:'miss',crit:false}); p.alive=false; continue; }
+      if(p.x<-20||p.x>W+20||p.y>H+40){ p.alive=false; continue; }
+      anyAlive=true;
+    }
+    if(!anyAlive){ endShot(); }
+  }
+  for(const f of floaters) f.t+=dt;
+  floaters=floaters.filter(f=>f.t<1.1);
+  draw();
+  requestAnimationFrame(step);
+}
+function endShot(){
+  flying=false;
+  if(foe.hp<=0){ setMsg("MENANG! Robot kalah. Klik Ulangi."); turn='over'; return; }
+  if(you.hp<=0){ setMsg("KALAH! Klik Ulangi."); turn='over'; return; }
+  if(turn==='you'){ turn='foe'; setMsg("Giliran Robot…"); setTimeout(()=>fire('foe'), 650); }
+  else { // after foe, new wind, back to player
+    wind=Math.round((Math.random()*2-1)*12);
+    document.getElementById('windV').textContent=(wind>0?'+':'')+wind;
+    turn='you'; setMsg("Giliran Anda. Angin: "+(wind>0?'+':'')+wind+".");
+  }
+}
+
+// ---- draw ----
+function draw(){
+  // sky
+  const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#17324a'); g.addColorStop(1,'#0e1622');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // platforms (terrain)
+  for(const p of platforms){
+    ctx.fillStyle='#2e4a32'; ctx.fillRect(p.x,p.y,p.w,p.h);
+    ctx.fillStyle='#3c6140'; ctx.fillRect(p.x,p.y,p.w,10);
+  }
+  // wind banner
+  ctx.fillStyle='rgba(255,255,255,.08)'; ctx.fillRect(W/2-70,12,140,26);
+  ctx.fillStyle='#ffcf4d'; ctx.font='bold 14px sans-serif'; ctx.textAlign='center';
+  ctx.fillText('ANGIN '+(wind>0?'▶ +':wind<0?'◀ ':'')+wind, W/2, 30);
+  // aim preview (player turn)
+  if(turn==='you' && !flying) drawAimPreview();
+  // ants
+  drawAnt(you); drawAnt(foe);
+  // hp bars
+  drawHP(you, 20, 20, 'left'); drawHP(foe, W-220, 20, 'right');
+  // projectiles
+  for(const p of projectiles){ if(!p.alive) continue;
+    ctx.fillStyle='#ffe08a'; ctx.beginPath(); ctx.arc(p.x,p.y,5,0,7); ctx.fill();
+    ctx.strokeStyle='rgba(255,224,138,.4)'; ctx.beginPath(); ctx.arc(p.x,p.y,9,0,7); ctx.stroke();
+  }
+  // damage floaters
+  ctx.textAlign='center';
+  for(const f of floaters){
+    ctx.globalAlpha=Math.max(0,1-f.t); ctx.fillStyle=f.txt==='miss'?'#9fb3c8':(f.crit?'#ffcf4d':'#ff8080');
+    ctx.font='bold '+(f.crit?20:16)+'px sans-serif';
+    ctx.fillText(f.txt, f.x, f.y-f.t*40); ctx.globalAlpha=1;
+  }
+  ctx.textAlign='left';
+}
+function drawAimPreview(){
+  const a=+ang.value*Math.PI/180, v=+pow.value*POWER_TO_VEL;
+  let x=you.x,y=you.y-28,vx=Math.cos(a)*v*you.dir,vy=-Math.sin(a)*v;
+  ctx.fillStyle='rgba(255,207,77,.5)';
+  for(let i=0;i<60;i++){
+    vx+=WIND_ACCEL*wind*0.016; vy+=G*0.016*30; x+=vx*PX*0.016*2.2; y+=vy*PX*0.016*2.2;
+    if(i%3===0){ ctx.beginPath(); ctx.arc(x,y,2.2,0,7); ctx.fill(); }
+    if(y>platformTop(x)||x<0||x>W) break;
+  }
+}
+function drawAnt(ant){
+  const x=ant.x, y=ant.y, d=ant.dir, col=ant.ref.color;
+  ctx.save(); ctx.translate(x,y);
+  // legs
+  ctx.strokeStyle='#2a2f3a'; ctx.lineWidth=3;
+  for(const lx of [-10,-2,6]){ ctx.beginPath(); ctx.moveTo(lx,-6); ctx.lineTo(lx-4,2); ctx.stroke(); }
+  // abdomen + head (chibi, original rounded forms)
+  ctx.fillStyle=col;
+  ctx.beginPath(); ctx.ellipse(-6,-18,14,12,0,0,7); ctx.fill();      // body
+  ctx.beginPath(); ctx.ellipse(10*d,-26,10,10,0,0,7); ctx.fill();    // head
+  // antennae
+  ctx.strokeStyle=col; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(12*d,-34); ctx.lineTo(18*d,-44); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(8*d,-34);  ctx.lineTo(12*d,-45); ctx.stroke();
+  // eyes
+  ctx.fillStyle='#10161f'; ctx.beginPath(); ctx.arc(13*d,-27,2,0,7); ctx.fill();
+  // tiny cannon (weapon) pointing by aim on player's turn
+  ctx.strokeStyle='#cfd8e6'; ctx.lineWidth=4;
+  let barrel = (ant===you && turn==='you') ? +ang.value : 40;
+  const ba=barrel*Math.PI/180;
+  ctx.beginPath(); ctx.moveTo(10*d,-26); ctx.lineTo(10*d+Math.cos(ba)*16*d, -26-Math.sin(ba)*16); ctx.stroke();
+  ctx.restore();
+}
+function drawHP(ant,x,y,align){
+  ctx.fillStyle='rgba(0,0,0,.35)'; ctx.fillRect(x,y,200,26);
+  const pct=ant.hp/ant.maxhp;
+  ctx.fillStyle=ant.ref.color; ctx.fillRect(x+3,y+3,194*pct,10);
+  ctx.fillStyle='#fff'; ctx.font='bold 12px sans-serif'; ctx.textAlign='left';
+  ctx.fillText(ant.ref.name+'  '+Math.ceil(ant.hp)+' / '+ant.maxhp, x+6, y+24);
+}
+
+newRound(true);
+requestAnimationFrame(step);
+</script>
+</body>
+</html>

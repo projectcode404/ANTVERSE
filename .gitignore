@@ -1,0 +1,21 @@
+# Local Claude Code settings (machine-specific; not project source)
+.claude/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Node / build (for future client/admin)
+node_modules/
+dist/
+build/
+.env
+.env.*
+*.log
+
+# Reference research cache (third-party videos/frames live OUTSIDE the repo
+# in ~/antverse-research-cache; never commit reference assets — see
+# docs/03-reference-research/IP_ASSET_REGISTER.md)
